@@ -227,8 +227,9 @@ display is still cut correctly.
 
 ## Diagnostics
 
-Each launch writes a fresh log to `/tmp/whittle.log` (override with
-`$WHITTLE_LOG`), and the path is printed to stderr on startup. Both sides write
+Each launch writes a fresh, owner-only log to `$XDG_RUNTIME_DIR/whittle.log`
+(or `/tmp/whittle.log` without it; override with `$WHITTLE_LOG`), and the path
+is printed to stderr on startup. Both sides write
 to it, so a preview failure reads as one sequence: the container and MIME type
 when the file was opened, the `<video>` element's state transitions, every
 range request that reached the server and what it answered, and any CSP refusal

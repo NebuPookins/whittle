@@ -9,15 +9,18 @@
 //! and hands the `<video>` element an `http://127.0.0.1:<port>/<token>` URL.
 //!
 //! Only the file currently open for preview is reachable, addressed by an
-//! opaque token rather than by path: the webview cannot name a file, so it
-//! cannot ask for one we did not offer. The server binds 127.0.0.1 only, so it
-//! is not reachable from another machine.
+//! unguessable random token rather than by path: the webview cannot name a
+//! file, so it cannot ask for one we did not offer. The server binds 127.0.0.1
+//! only, so it is not reachable from another machine — but anything on *this*
+//! machine can connect: other users' processes, and web pages in a browser
+//! (by scanning loopback ports, or by DNS rebinding a hostname to 127.0.0.1,
+//! which makes the response readable to the page). The token is the only thing
+//! standing between them and the user's video, so it must not be guessable.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::applog;
@@ -26,10 +29,27 @@ use crate::applog;
 /// requested. Larger files are streamed.
 const INLINE_LIMIT: u64 = 16 * 1024 * 1024;
 
+/// A fresh, unguessable 128-bit token from the OS's secure random source —
+/// far beyond what anyone could enumerate over a loopback socket — as it
+/// appears in the URL: fixed-width lowercase hex.
+fn new_token() -> std::io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| std::io::Error::other(format!("no secure randomness for a preview token: {e}")))?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
+}
+
+/// Compare a requested token with the real one in time that does not depend on
+/// how many leading characters match, so response timing cannot reveal the
+/// token a character at a time.
+fn same_token(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
 /// The file currently open for preview.
 #[derive(Debug, Clone)]
 struct Preview {
-    token: u64,
+    token: String,
     path: PathBuf,
     mime: &'static str,
 }
@@ -37,25 +57,24 @@ struct Preview {
 #[derive(Default)]
 struct PreviewState {
     current: RwLock<Option<Preview>>,
-    tokens: AtomicU64,
 }
 
 impl PreviewState {
     /// Offer `path` for preview, replacing whatever was offered before, and
-    /// return the token that addresses it.
+    /// return the token that addresses it, as it appears in the URL.
     ///
     /// The token also cache-busts: a new file gets a new URL, so the webview
     /// cannot serve a previous file's bytes out of its own cache.
-    fn offer(&self, path: PathBuf, mime: &'static str) -> u64 {
-        let token = self.tokens.fetch_add(1, Ordering::SeqCst) + 1;
+    fn offer(&self, path: PathBuf, mime: &'static str) -> std::io::Result<String> {
+        let token = new_token()?;
         let mut slot = self.current.write().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(Preview { token, path, mime });
-        token
+        *slot = Some(Preview { token: token.clone(), path, mime });
+        Ok(token)
     }
 
-    fn get(&self, token: u64) -> Option<Preview> {
+    fn get(&self, token: &str) -> Option<Preview> {
         let slot = self.current.read().unwrap_or_else(|e| e.into_inner());
-        slot.as_ref().filter(|p| p.token == token).cloned()
+        slot.as_ref().filter(|p| same_token(&p.token, token)).cloned()
     }
 }
 
@@ -81,7 +100,7 @@ impl PreviewServer {
     }
 
     /// Offer a file for preview and return the token that addresses it.
-    pub fn offer(&self, path: PathBuf, mime: &'static str) -> u64 {
+    pub fn offer(&self, path: PathBuf, mime: &'static str) -> std::io::Result<String> {
         self.state.offer(path, mime)
     }
 
@@ -166,13 +185,10 @@ pub fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
     Some((start, end))
 }
 
-/// Parse the `/<token>` path into the token it names.
-fn route(path: &str) -> Option<u64> {
-    path.trim_start_matches('/')
-        .split('/')
-        .next()?
-        .parse()
-        .ok()
+/// The token a `/<token>` path names; any trailing segment is ignored.
+fn route(path: &str) -> &str {
+    let rest = path.trim_start_matches('/');
+    rest.split_once('/').map_or(rest, |(token, _)| token)
 }
 
 fn read_at(file: &mut File, start: u64, len: u64) -> std::io::Result<Vec<u8>> {
@@ -303,11 +319,7 @@ fn serve<W: Write>(
     range: Option<&str>,
     state: &PreviewState,
 ) -> std::io::Result<()> {
-    let Some(token) = route(path) else {
-        applog::line("preview", "-> 404 (unparsable path)");
-        return write_response(out, "404 Not Found", &[], &[]);
-    };
-    let Some(preview) = state.get(token) else {
+    let Some(preview) = state.get(route(path)) else {
         // A stale URL for a file that is no longer open, or one we never offered.
         applog::line("preview", "-> 404 (no such token; stale or never offered)");
         return write_response(out, "404 Not Found", &[], &[]);
@@ -452,11 +464,10 @@ mod tests {
 
     #[test]
     fn a_route_names_a_file() {
-        assert_eq!(route("/7"), Some(7));
-        assert_eq!(route("/nope"), None);
-        assert_eq!(route("/"), None);
+        assert_eq!(route("/3f9a"), "3f9a");
+        assert_eq!(route("/"), "");
         // A trailing segment is ignored — the URL is token-only.
-        assert_eq!(route("/7/anything"), Some(7));
+        assert_eq!(route("/3f9a/anything"), "3f9a");
     }
 
     #[test]
@@ -498,13 +509,27 @@ mod tests {
     #[test]
     fn only_the_current_file_is_reachable() {
         let state = PreviewState::default();
-        let first = state.offer(PathBuf::from("/v/a.mkv"), "video/x-matroska");
-        let second = state.offer(PathBuf::from("/v/b.mp4"), "video/mp4");
+        let first = state.offer(PathBuf::from("/v/a.mkv"), "video/x-matroska").unwrap();
+        let second = state.offer(PathBuf::from("/v/b.mp4"), "video/mp4").unwrap();
 
-        assert!(state.get(second).is_some(), "the open file must be served");
-        assert!(state.get(first).is_none(), "a superseded file must not be");
-        assert!(state.get(9999).is_none(), "an invented token must not be");
+        assert!(state.get(&second).is_some(), "the open file must be served");
+        assert!(state.get(&first).is_none(), "a superseded file must not be");
+        assert!(state.get("9999").is_none(), "an invented token must not be");
+        assert!(state.get("").is_none(), "an empty token must not be");
         assert_ne!(first, second, "each file needs its own cache-busting URL");
+    }
+
+    #[test]
+    fn tokens_are_not_guessable() {
+        let state = PreviewState::default();
+        let token = state.offer(PathBuf::from("/v/a.mkv"), "video/x-matroska").unwrap();
+
+        // The first file must not sit at a predictable address like `/1`.
+        for guess in ["0", "1", "2"] {
+            assert!(state.get(guess).is_none(), "{guess}");
+        }
+        assert_eq!(token.len(), 32, "128 random bits, hex-encoded");
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "safe in a URL path");
     }
 
     /// Run `serve` into a buffer and split the raw response into (head, body).
@@ -532,7 +557,7 @@ mod tests {
         std::fs::write(&path, b"0123456789abcdef").unwrap();
 
         let state = PreviewState::default();
-        let token = state.offer(path.clone(), "application/octet-stream");
+        let token = state.offer(path.clone(), "application/octet-stream").unwrap();
         let (head, body) = serve_bytes("GET", &format!("/{token}"), Some("bytes=4-7"), &state);
 
         assert!(head.starts_with("HTTP/1.1 206 Partial Content"));
@@ -550,7 +575,7 @@ mod tests {
         std::fs::write(&path, b"hello").unwrap();
 
         let state = PreviewState::default();
-        let token = state.offer(path.clone(), "application/octet-stream");
+        let token = state.offer(path.clone(), "application/octet-stream").unwrap();
         let (head, body) = serve_bytes("GET", &format!("/{token}"), None, &state);
 
         assert!(head.starts_with("HTTP/1.1 200 OK"));

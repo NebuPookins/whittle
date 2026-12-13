@@ -46,7 +46,7 @@ export const exportTrim = (
  * `preview.rs`. It has to be HTTP: WebKitGTK's GStreamer pipeline cannot source
  * media from a custom URI scheme, so the bytes travel as plain HTTP instead.
  */
-export const previewUrl = (baseUrl: string, token: number): string =>
+export const previewUrl = (baseUrl: string, token: string): string =>
   `${baseUrl}/${token}`;
 
 /**

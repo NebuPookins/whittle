@@ -33,7 +33,7 @@ pub struct ToolStatus {
 pub struct OpenedFile {
     #[serde(flatten)]
     pub meta: VideoMetadata,
-    pub preview_token: u64,
+    pub preview_token: String,
     /// Origin of the loopback server streaming the file for preview; the
     /// frontend appends `/{token}` to build the `<video>` URL.
     pub preview_base_url: String,
@@ -81,7 +81,7 @@ async fn probe_file(app: AppHandle, path: String) -> Result<OpenedFile, AppError
     // URI scheme, so the bytes travel as plain HTTP; see `preview`.
     let server = app.state::<preview::PreviewServer>();
     let mime = preview::mime_for(&meta.container, &meta.video_codec);
-    let preview_token = server.offer(std::path::PathBuf::from(&meta.path), mime);
+    let preview_token = server.offer(std::path::PathBuf::from(&meta.path), mime)?;
 
     applog::line(
         "probe",
