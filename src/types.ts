@@ -6,6 +6,11 @@ export type FrameAccurateSupport =
 /** Mirrors `OpenedFile` (a flattened `probe::VideoMetadata`). Times are 0-based seconds. */
 export interface VideoMetadata {
   readonly path: string;
+  /**
+   * When this open was requested, relative to others: higher is newer. Opens
+   * can finish out of order, and only the newest one may be shown.
+   */
+  readonly openId: number;
   /** Addresses this file on the loopback preview server; random and URL-safe. */
   readonly previewToken: string;
   /** Origin of the server streaming the file; append `/{previewToken}`. */

@@ -20,7 +20,8 @@ export const VIDEO_EXTENSIONS = [
 
 export const checkTools = (): Promise<ToolStatus> => invoke("check_tools");
 
-export const probeFile = (path: string): Promise<VideoMetadata> =>
+/** Resolves to `null` when a file opened after this one has already superseded it. */
+export const probeFile = (path: string): Promise<VideoMetadata | null> =>
   invoke("probe_file", { path });
 
 export const startKeyframeScan = (

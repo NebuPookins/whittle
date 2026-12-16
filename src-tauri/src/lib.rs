@@ -33,6 +33,9 @@ pub struct ToolStatus {
 pub struct OpenedFile {
     #[serde(flatten)]
     pub meta: VideoMetadata,
+    /// Orders this open against others still in flight: the frontend keeps the
+    /// result with the highest ticket, whichever order they finish in.
+    pub open_id: preview::OpenTicket,
     pub preview_token: String,
     /// Origin of the loopback server streaming the file for preview; the
     /// frontend appends `/{token}` to build the `<video>` URL.
@@ -61,8 +64,13 @@ async fn check_tools() -> ToolStatus {
     })
 }
 
+/// Probe a file and offer it for preview. `None` means a file opened after
+/// this one has already been offered, so this result is stale and dropped.
 #[tauri::command]
-async fn probe_file(app: AppHandle, path: String) -> Result<OpenedFile, AppError> {
+async fn probe_file(app: AppHandle, path: String) -> Result<Option<OpenedFile>, AppError> {
+    // Taken before probing, so the order is the order the user asked in.
+    let server = app.state::<preview::PreviewServer>();
+    let open_id = server.ticket();
     let meta = {
         let path = path.clone();
         blocking(move || -> Result<VideoMetadata, AppError> {
@@ -79,9 +87,11 @@ async fn probe_file(app: AppHandle, path: String) -> Result<OpenedFile, AppError
     // Offer the file for preview under its real container type, streamed over
     // the loopback HTTP server — WebKitGTK cannot source media from a custom
     // URI scheme, so the bytes travel as plain HTTP; see `preview`.
-    let server = app.state::<preview::PreviewServer>();
     let mime = preview::mime_for(&meta.container, &meta.video_codec);
-    let preview_token = server.offer(std::path::PathBuf::from(&meta.path), mime)?;
+    let Some(preview_token) = server.offer(open_id, std::path::PathBuf::from(&meta.path), mime)? else {
+        applog::line("probe", &format!("dropped {}: a later open superseded it", meta.path));
+        return Ok(None);
+    };
 
     applog::line(
         "probe",
@@ -100,11 +110,12 @@ async fn probe_file(app: AppHandle, path: String) -> Result<OpenedFile, AppError
         ),
     );
 
-    Ok(OpenedFile {
+    Ok(Some(OpenedFile {
         meta,
+        open_id,
         preview_token,
         preview_base_url: server.base_url().to_string(),
-    })
+    }))
 }
 
 /// Start a background keyframe scan. Results stream back as

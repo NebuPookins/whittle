@@ -21,7 +21,10 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+use serde::Serialize;
 
 use crate::applog;
 
@@ -46,6 +49,13 @@ fn same_token(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A file's place in the order it was asked to be opened, taken when the open
+/// *begins*. Probing takes as long as ffprobe does, so two opens can finish in
+/// either order; the ticket is how the newest request wins regardless.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct OpenTicket(u64);
+
 /// The file currently open for preview.
 #[derive(Debug, Clone)]
 struct Preview {
@@ -57,19 +67,35 @@ struct Preview {
 #[derive(Default)]
 struct PreviewState {
     current: RwLock<Option<Preview>>,
+    /// The last ticket handed out.
+    issued: AtomicU64,
 }
 
 impl PreviewState {
+    fn ticket(&self) -> OpenTicket {
+        OpenTicket(self.issued.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
     /// Offer `path` for preview, replacing whatever was offered before, and
     /// return the token that addresses it, as it appears in the URL.
     ///
+    /// `None` means a newer open has been asked for since `ticket` was taken,
+    /// so this one is stale and the slot is left alone: a slow open finishing
+    /// late must not take the server away from the file on screen (whose
+    /// preview would go dead), even when the newer open goes on to fail.
+    ///
     /// The token also cache-busts: a new file gets a new URL, so the webview
     /// cannot serve a previous file's bytes out of its own cache.
-    fn offer(&self, path: PathBuf, mime: &'static str) -> std::io::Result<String> {
+    fn offer(&self, ticket: OpenTicket, path: PathBuf, mime: &'static str) -> std::io::Result<Option<String>> {
         let token = new_token()?;
         let mut slot = self.current.write().unwrap_or_else(|e| e.into_inner());
+        // Checked under the lock, so a newer open cannot be offered in between
+        // and then be overwritten by this one.
+        if self.issued.load(Ordering::SeqCst) != ticket.0 {
+            return Ok(None);
+        }
         *slot = Some(Preview { token: token.clone(), path, mime });
-        Ok(token)
+        Ok(Some(token))
     }
 
     fn get(&self, token: &str) -> Option<Preview> {
@@ -99,9 +125,15 @@ impl PreviewServer {
         })
     }
 
-    /// Offer a file for preview and return the token that addresses it.
-    pub fn offer(&self, path: PathBuf, mime: &'static str) -> std::io::Result<String> {
-        self.state.offer(path, mime)
+    /// Take a place in line for opening a file; see [`OpenTicket`].
+    pub fn ticket(&self) -> OpenTicket {
+        self.state.ticket()
+    }
+
+    /// Offer a file for preview and return the token that addresses it, or
+    /// `None` if a newer open has been asked for since `ticket` was taken.
+    pub fn offer(&self, ticket: OpenTicket, path: PathBuf, mime: &'static str) -> std::io::Result<Option<String>> {
+        self.state.offer(ticket, path, mime)
     }
 
     /// The origin the frontend builds its preview URL from.
@@ -506,11 +538,16 @@ mod tests {
         assert_eq!(parse_range("bytes=-0", 1000), None);
     }
 
+    /// Open `path` with a fresh ticket, which can never be superseded.
+    fn offer_now(state: &PreviewState, path: impl Into<PathBuf>, mime: &'static str) -> String {
+        state.offer(state.ticket(), path.into(), mime).unwrap().expect("a fresh ticket is the newest")
+    }
+
     #[test]
     fn only_the_current_file_is_reachable() {
         let state = PreviewState::default();
-        let first = state.offer(PathBuf::from("/v/a.mkv"), "video/x-matroska").unwrap();
-        let second = state.offer(PathBuf::from("/v/b.mp4"), "video/mp4").unwrap();
+        let first = offer_now(&state, PathBuf::from("/v/a.mkv"), "video/x-matroska");
+        let second = offer_now(&state, PathBuf::from("/v/b.mp4"), "video/mp4");
 
         assert!(state.get(&second).is_some(), "the open file must be served");
         assert!(state.get(&first).is_none(), "a superseded file must not be");
@@ -520,9 +557,31 @@ mod tests {
     }
 
     #[test]
+    fn an_open_that_finishes_late_does_not_replace_a_newer_one() {
+        let state = PreviewState::default();
+        let slow = state.ticket();
+        let fast = state.ticket();
+        let newer = state.offer(fast, PathBuf::from("/v/b.mp4"), "video/mp4").unwrap().unwrap();
+
+        assert_eq!(state.offer(slow, PathBuf::from("/v/a.mkv"), "video/x-matroska").unwrap(), None);
+        assert!(state.get(&newer).is_some(), "the newer file must still be served");
+    }
+
+    #[test]
+    fn an_open_superseded_by_one_that_fails_leaves_the_current_file_alone() {
+        let state = PreviewState::default();
+        let shown = offer_now(&state, "/v/x.mp4", "video/mp4");
+        let slow = state.ticket();
+        let _failed = state.ticket(); // asked for, then never offered
+
+        assert_eq!(state.offer(slow, PathBuf::from("/v/a.mkv"), "video/x-matroska").unwrap(), None);
+        assert!(state.get(&shown).is_some(), "the file on screen must still be served");
+    }
+
+    #[test]
     fn tokens_are_not_guessable() {
         let state = PreviewState::default();
-        let token = state.offer(PathBuf::from("/v/a.mkv"), "video/x-matroska").unwrap();
+        let token = offer_now(&state, PathBuf::from("/v/a.mkv"), "video/x-matroska");
 
         // The first file must not sit at a predictable address like `/1`.
         for guess in ["0", "1", "2"] {
@@ -557,7 +616,7 @@ mod tests {
         std::fs::write(&path, b"0123456789abcdef").unwrap();
 
         let state = PreviewState::default();
-        let token = state.offer(path.clone(), "application/octet-stream").unwrap();
+        let token = offer_now(&state, path.clone(), "application/octet-stream");
         let (head, body) = serve_bytes("GET", &format!("/{token}"), Some("bytes=4-7"), &state);
 
         assert!(head.starts_with("HTTP/1.1 206 Partial Content"));
@@ -575,7 +634,7 @@ mod tests {
         std::fs::write(&path, b"hello").unwrap();
 
         let state = PreviewState::default();
-        let token = state.offer(path.clone(), "application/octet-stream").unwrap();
+        let token = offer_now(&state, path.clone(), "application/octet-stream");
         let (head, body) = serve_bytes("GET", &format!("/{token}"), None, &state);
 
         assert!(head.starts_with("HTTP/1.1 200 OK"));

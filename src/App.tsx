@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 import { ActionBar, type ActionHandlers } from "./components/ActionBar";
 import { EmptyState } from "./components/EmptyState";
@@ -79,7 +79,12 @@ async function probeTools(): Promise<ToolStatus> {
 export default function App() {
   const [tools, setTools] = useState<ToolStatus | null>(null);
   const [meta, setMeta] = useState<VideoMetadata | null>(null);
+  /** Whether the most recently requested open is still being probed. */
   const [opening, setOpening] = useState(false);
+  /** Counts open requests; only the latest one's outcome is reported. */
+  const latestRequest = useRef(0);
+  /** `openId` of the file on screen; see `load`. */
+  const shownOpenId = useRef(0);
   const [exporting, setExporting] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [toasts, setToasts] = useState<readonly Toast[]>([]);
@@ -209,15 +214,27 @@ export default function App() {
 
   const load = useCallback(
     async (path: string) => {
+      // Opening another file mid-probe supersedes this one: the user has
+      // moved on, so neither its spinner nor its failure is theirs to see.
+      const request = ++latestRequest.current;
+      const isLatest = () => request === latestRequest.current;
       setOpening(true);
       try {
+        // The backend decides what is shown: it only offers the newest open
+        // (`null` otherwise), so whatever it does offer must be shown, or the
+        // preview server and the screen would disagree. The id check catches
+        // two offered opens whose replies arrive out of order.
         const probed = await probeFile(path);
+        if (probed === null || probed.openId <= shownOpenId.current) return;
+        shownOpenId.current = probed.openId;
         setMeta(probed);
         dispatch({ type: "load", duration: probed.duration });
       } catch (e) {
-        notify("error", "Could not open that file", toAppError(e).message);
+        if (isLatest()) {
+          notify("error", "Could not open that file", toAppError(e).message);
+        }
       } finally {
-        setOpening(false);
+        if (isLatest()) setOpening(false);
       }
     },
     [notify],
