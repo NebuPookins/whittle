@@ -22,3 +22,10 @@ export const exportModeFor = (
   wantsFrameAccurate && support.status === "supported"
     ? "frameAccurate"
     : "keyframeCopy";
+
+/** A stream-copy export is safe only after the scan found a seek keyframe. */
+export const keyframeCopyReady = (
+  scanning: boolean,
+  scanError: string | null,
+  keyframeCount: number,
+): boolean => !scanning && scanError === null && keyframeCount > 0;

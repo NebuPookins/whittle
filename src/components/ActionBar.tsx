@@ -251,7 +251,9 @@ export function ActionBar({
           disabled={exporting || awaitingKeyframes}
           title={
             awaitingKeyframes
-              ? "Waiting for the keyframe scan to settle where the cut starts"
+              ? scanning
+                ? "Waiting for the keyframe scan to settle where the cut starts"
+                : "Cannot save a stream copy until keyframes are available"
               : "Write the current range to a new file (Ctrl+S)"
           }
         >

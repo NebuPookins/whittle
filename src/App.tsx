@@ -18,7 +18,7 @@ import {
   type WaypointDirection,
 } from "./core/clip";
 import { editorReducer, initEditor } from "./core/editor";
-import { exportModeFor } from "./core/exportMode";
+import { exportModeFor, keyframeCopyReady } from "./core/exportMode";
 import { sameTime } from "./core/num";
 import { basename, splitExtension, suggestExportPath } from "./core/paths";
 import { formatBytes, formatSpan } from "./core/timecode";
@@ -113,7 +113,9 @@ export default function App() {
       : exportModeFor(wantsFrameAccurate, meta.frameAccurate);
   // A stream copy must start on a keyframe, and until the scan settles there
   // is no knowing which one. A frame-accurate export finds its own.
-  const awaitingKeyframes = mode === "keyframeCopy" && scan.scanning;
+  const awaitingKeyframes =
+    mode === "keyframeCopy" &&
+    !keyframeCopyReady(scan.scanning, scan.error, scan.keyframes.length);
   const cut = useMemo(
     () => effectiveCut(pending, keyframes, mode),
     [pending, keyframes, mode],
