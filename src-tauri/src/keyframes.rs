@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -113,6 +113,41 @@ fn superseded(generation: &AtomicU64, scan_id: u64) -> bool {
     generation.load(Ordering::SeqCst) != scan_id
 }
 
+/// Why `read_keyframes` stopped reading.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    /// The listing ran to its end.
+    Eof,
+    /// A newer scan took over; the rest of the listing is unwanted.
+    Superseded,
+}
+
+/// Feed every keyframe timestamp in an ffprobe packet listing to `on_keyframe`.
+///
+/// Rows are decoded lossily: the fields that matter are plain ASCII, so a
+/// stray non-UTF-8 byte in some other row must not end the scan early and
+/// pass a truncated list off as complete. A genuine read error is returned
+/// rather than treated as the end of the listing, for the same reason.
+fn read_keyframes(
+    mut reader: impl BufRead,
+    superseded: impl Fn() -> bool,
+    mut on_keyframe: impl FnMut(f64),
+) -> io::Result<Ended> {
+    let mut row = Vec::new();
+    loop {
+        if superseded() {
+            return Ok(Ended::Superseded);
+        }
+        row.clear();
+        if reader.read_until(b'\n', &mut row)? == 0 {
+            return Ok(Ended::Eof);
+        }
+        if let Some(t) = parse_packet_line(&String::from_utf8_lossy(&row)) {
+            on_keyframe(t);
+        }
+    }
+}
+
 fn scan(
     app: &AppHandle,
     generation: &AtomicU64,
@@ -127,7 +162,7 @@ fn scan(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => AppError::ToolMissing { tool: "ffprobe" },
+            io::ErrorKind::NotFound => AppError::ToolMissing { tool: "ffprobe" },
             _ => AppError::Io(e.to_string()),
         })?;
 
@@ -159,20 +194,27 @@ fn scan(
         *last = Instant::now();
     };
 
-    for line in BufReader::new(stdout).lines() {
-        if superseded(generation, scan_id) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(Scan::Cancelled);
-        }
-        let Ok(line) = line else { break };
-        if let Some(t) = parse_packet_line(&line) {
+    let read = read_keyframes(
+        BufReader::new(stdout),
+        || superseded(generation, scan_id),
+        |t| {
             pending.push(t);
             total += 1;
             if pending.len() >= BATCH_SIZE || last_flush.elapsed() >= BATCH_INTERVAL {
                 flush(&mut pending, &mut last_flush);
             }
-        }
+        },
+    );
+    // Stdout is no longer drained once reading stops early, so the child must
+    // be killed: left alone it would block on a full pipe and the `wait` below
+    // would never return, leaving the scan "running" forever.
+    if !matches!(read, Ok(Ended::Eof)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return match read {
+            Err(e) => Err(AppError::Io(format!("reading ffprobe's keyframe listing failed: {e}"))),
+            Ok(_) => Ok(Scan::Cancelled),
+        };
     }
     flush(&mut pending, &mut last_flush);
 
@@ -243,6 +285,48 @@ mod tests {
     #[test]
     fn empty_input_stays_empty() {
         assert!(normalize(vec![], 0.0).is_empty());
+    }
+
+    fn read_all(input: &[u8]) -> (io::Result<Ended>, Vec<f64>) {
+        let mut got = Vec::new();
+        let ended = read_keyframes(input, || false, |t| got.push(t));
+        (ended, got)
+    }
+
+    #[test]
+    fn reads_every_keyframe_to_the_end_of_the_listing() {
+        let (ended, got) = read_all(b"0.000000,K__\n0.040000,___\n3.200000,K__");
+        assert_eq!(ended.unwrap(), Ended::Eof);
+        assert_eq!(got, vec![0.0, 3.2]);
+    }
+
+    #[test]
+    fn a_non_utf8_row_does_not_cut_the_listing_short() {
+        let (ended, got) = read_all(b"0.000000,K__\n\xff\xfe,junk\n3.200000,K__\n");
+        assert_eq!(ended.unwrap(), Ended::Eof);
+        assert_eq!(got, vec![0.0, 3.2]);
+    }
+
+    struct Failing;
+    impl io::Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("pipe broke"))
+        }
+    }
+
+    #[test]
+    fn a_read_error_is_reported_not_taken_for_the_end() {
+        let reader = BufReader::new(b"0.000000,K__\n".chain(Failing));
+        let ended = read_keyframes(reader, || false, |_| {});
+        assert!(ended.is_err());
+    }
+
+    #[test]
+    fn stops_once_superseded() {
+        let mut got = Vec::new();
+        let ended = read_keyframes(&b"0.000000,K__\n3.200000,K__\n"[..], || true, |t| got.push(t));
+        assert_eq!(ended.unwrap(), Ended::Superseded);
+        assert!(got.is_empty());
     }
 
     #[test]
